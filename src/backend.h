@@ -168,6 +168,8 @@ namespace gamescope
     enum class ConnectorProperty
     {
         IsFileBrowser,
+        // A popup is open on top of another popup, e.g. a submenu over its menu.
+        HasNestedPopup,
     };
 
     class IBackendConnector
@@ -367,6 +369,25 @@ namespace gamescope
 
         virtual bool SupportsExplicitSync() const = 0;
 
+        virtual bool SupportsScreenSleep() const
+        {
+            return false;
+        }
+
+        virtual void SleepScreen( gamescope::GamescopeScreenType eType, bool bSleep )
+        {
+        }
+
+        virtual bool ScreenAsleep( gamescope::GamescopeScreenType eType )
+        {
+            return false;
+        }
+
+        virtual bool WaitForScreenAsleep( gamescope::GamescopeScreenType eType, uint32_t uTimeoutMs )
+        {
+            return false;
+        }
+
         // Dumb helper we should remove to support multi display someday.
         gamescope::GamescopeScreenType GetScreenType()
         {
@@ -385,6 +406,8 @@ namespace gamescope
         virtual void HackUpdatePatchedEdid() = 0;
 
         virtual bool NeedsFrameSync() const = 0;
+        // Desktop-nested backends can pace a requested rate independently of host scanout.
+        virtual bool SupportsIndependentRefresh() const = 0;
 
         virtual TouchClickMode GetTouchClickMode() = 0;
 
@@ -422,6 +445,7 @@ namespace gamescope
         virtual void HackUpdatePatchedEdid() override {}
 
         virtual bool NeedsFrameSync() const override;
+        virtual bool SupportsIndependentRefresh() const override { return false; }
 
         virtual TouchClickMode GetTouchClickMode() override;
 

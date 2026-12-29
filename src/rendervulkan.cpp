@@ -48,6 +48,8 @@
 #include "cs_gaussian_blur_horizontal.h"
 #include "cs_nis.h"
 #include "cs_nis_fp16.h"
+#include "cs_nis_hdr_linear.h"
+#include "cs_nis_hdr_linear_fp16.h"
 #include "cs_rgb_to_nv12.h"
 #include "cs_sgsr.h"
 
@@ -535,6 +537,7 @@ bool CVulkanDevice::createDevice()
 		VkPhysicalDeviceProperties deviceProperties;
 		vk.GetPhysicalDeviceProperties( physDev(), &deviceProperties );
 		m_uVendorID = deviceProperties.vendorID;
+		m_uUploadAlignment = std::max<uint32_t>( 16, deviceProperties.limits.minUniformBufferOffsetAlignment );
 	}
 
 	float queuePriorities = 1.0f;
@@ -648,6 +651,7 @@ bool CVulkanDevice::createDevice()
 		.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
 		.pNext = &presentIdFeatures,
 		.features = {
+			.shaderStorageImageWriteWithoutFormat = VK_TRUE,
 			.shaderInt16 = m_bSupportsFp16,
 		},
 	};
@@ -977,11 +981,13 @@ bool CVulkanDevice::createShaders()
 	{
 		SHADER(EASU, cs_easu_fp16);
 		SHADER(NIS, cs_nis_fp16);
+		SHADER(NIS_HDR_LINEAR, cs_nis_hdr_linear_fp16);
 	}
 	else
 	{
 		SHADER(EASU, cs_easu);
 		SHADER(NIS, cs_nis);
+		SHADER(NIS_HDR_LINEAR, cs_nis_hdr_linear);
 	}
 	SHADER(RGB_TO_NV12, cs_rgb_to_nv12);
 	SHADER(SGSR, cs_sgsr);
@@ -1214,6 +1220,7 @@ void CVulkanDevice::compileAllPipelines(std::stop_token st)
 	SHADER(RCAS, k_nMaxLayers, k_nMaxYcbcrMask_ToPreCompile, 1);
 	SHADER(EASU, 1, 1, 1);
 	SHADER(NIS, 1, 1, 1);
+	SHADER(NIS_HDR_LINEAR, 1, 1, 1);
 	SHADER(RGB_TO_NV12, 1, 1, 1);
 	SHADER(SGSR, 1, 1, 1);
 #undef SHADER
@@ -1549,6 +1556,11 @@ void CVulkanCmdBuffer::AddSignal( std::shared_ptr<VulkanTimelineSemaphore_t> pTi
 	m_ExternalSignals.emplace_back( std::move( pTimelineSemaphore ), ulPoint );
 }
 
+void CVulkanCmdBuffer::AddReleasePoint( std::shared_ptr<gamescope::CReleaseTimelinePoint> pReleasePoint )
+{
+	m_releasePoints.emplace_back( std::move( pReleasePoint ) );
+}
+
 void CVulkanDevice::wait(uint64_t sequence, bool reset)
 {
 	if (m_submissionSeqNo == sequence)
@@ -1603,6 +1615,7 @@ void CVulkanCmdBuffer::reset()
 {
 	vk_check( m_device->vk.ResetCommandBuffer(m_cmdBuffer, 0) );
 	m_textureRefs.clear();
+	m_releasePoints.clear();
 	m_usedDescriptorSets.clear();
 	m_textureState.clear();
 
@@ -1853,9 +1866,6 @@ void CVulkanCmdBuffer::copyImage(gamescope::Rc<CVulkanTexture> src, gamescope::R
 {
 	assert(src->width() == dst->width());
 	assert(src->height() == dst->height());
-	prepareSrcImage(src.get());
-	prepareDestImage(dst.get());
-	insertBarrier();
 
 	VkImageCopy region = {
 		.srcSubresource = {
@@ -1873,7 +1883,17 @@ void CVulkanCmdBuffer::copyImage(gamescope::Rc<CVulkanTexture> src, gamescope::R
 		},
 	};
 
-	m_device->vk.CmdCopyImage(m_cmdBuffer, src->vkImage(), VK_IMAGE_LAYOUT_GENERAL, dst->vkImage(), VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+	copyImageRegions(std::move(src), std::move(dst), std::span<const VkImageCopy>(&region, 1));
+}
+
+void CVulkanCmdBuffer::copyImageRegions(gamescope::Rc<CVulkanTexture> src, gamescope::Rc<CVulkanTexture> dst, std::span<const VkImageCopy> regions)
+{
+	assert(src->format() == dst->format());
+	prepareSrcImage(src.get());
+	prepareDestImage(dst.get());
+	insertBarrier();
+
+	m_device->vk.CmdCopyImage(m_cmdBuffer, src->vkImage(), VK_IMAGE_LAYOUT_GENERAL, dst->vkImage(), VK_IMAGE_LAYOUT_GENERAL, uint32_t(regions.size()), regions.data());
 
 	markDirty(dst.get());
 	m_textureRefs.emplace_back(std::move(src));
@@ -1899,6 +1919,23 @@ void CVulkanCmdBuffer::copyBufferToImage(VkBuffer buffer, VkDeviceSize offset, u
 	};
 
 	m_device->vk.CmdCopyBufferToImage(m_cmdBuffer, buffer, dst->vkImage(), VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+
+	markDirty(dst.get());
+
+	m_textureRefs.emplace_back(std::move(dst));
+}
+
+void CVulkanCmdBuffer::clearImage(gamescope::Rc<CVulkanTexture> dst, const VkClearColorValue &color)
+{
+	prepareDestImage(dst.get());
+	insertBarrier();
+	VkImageSubresourceRange range = {
+		.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+		.levelCount = 1,
+		.layerCount = 1,
+	};
+
+	m_device->vk.CmdClearColorImage(m_cmdBuffer, dst->vkImage(), VK_IMAGE_LAYOUT_GENERAL, &color, 1, &range);
 
 	markDirty(dst.get());
 
@@ -2191,6 +2228,12 @@ bool CVulkanTexture::BInit( uint32_t width, uint32_t height, uint32_t depth, uin
 		};
 
 		res = getModifierProps( &imageInfo, pDMA->modifier, &externalImageProperties );
+		if ( res == VK_ERROR_FORMAT_NOT_SUPPORTED && flags.bTransferSrc )
+		{
+			flags.bTransferSrc = false;
+			imageInfo.usage &= ~VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+			res = getModifierProps( &imageInfo, pDMA->modifier, &externalImageProperties );
+		}
 		if ( res != VK_SUCCESS && res != VK_ERROR_FORMAT_NOT_SUPPORTED ) {
 			vk_errorf( res, "getModifierProps failed" );
 			return false;
@@ -2240,25 +2283,40 @@ bool CVulkanTexture::BInit( uint32_t width, uint32_t height, uint32_t depth, uin
 			numPossibleModifiers = modifiers.size();
 		}
 
-		for ( size_t i = 0; i < numPossibleModifiers; i++ )
+		auto CollectModifiers = [&]() -> bool
 		{
-			uint64_t modifier = possibleModifiers[i];
+			modifiers.clear();
+			for ( size_t i = 0; i < numPossibleModifiers; i++ )
+			{
+				uint64_t modifier = possibleModifiers[i];
 
-			VkExternalImageFormatProperties externalFormatProps = {
-				.sType = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES,
-			};
-			res = getModifierProps( &imageInfo, modifier, &externalFormatProps );
-			if ( res == VK_ERROR_FORMAT_NOT_SUPPORTED )
-				continue;
-			else if ( res != VK_SUCCESS ) {
-				vk_errorf( res, "getModifierProps failed" );
-				return false;
+				VkExternalImageFormatProperties externalFormatProps = {
+					.sType = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES,
+				};
+				res = getModifierProps( &imageInfo, modifier, &externalFormatProps );
+				if ( res == VK_ERROR_FORMAT_NOT_SUPPORTED )
+					continue;
+				else if ( res != VK_SUCCESS ) {
+					vk_errorf( res, "getModifierProps failed" );
+					return false;
+				}
+
+				if ( !( externalFormatProps.externalMemoryProperties.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT ) )
+					continue;
+
+				modifiers.push_back( modifier );
 			}
+			return true;
+		};
 
-			if ( !( externalFormatProps.externalMemoryProperties.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT ) )
-				continue;
-
-			modifiers.push_back( modifier );
+		if ( !CollectModifiers() )
+			return false;
+		if ( modifiers.empty() && flags.bTransferSrc )
+		{
+			flags.bTransferSrc = false;
+			imageInfo.usage &= ~VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+			if ( !CollectModifiers() )
+				return false;
 		}
 
 		assert( modifiers.size() > 0 );
@@ -2278,6 +2336,20 @@ bool CVulkanTexture::BInit( uint32_t width, uint32_t height, uint32_t depth, uin
 
 		imageInfo.tiling = tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
 	}
+
+	if ( flags.bTransferSrc && tiling != VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT )
+	{
+		VkFormatProperties formatProps = {};
+		g_device.vk.GetPhysicalDeviceFormatProperties( g_device.physDev(), imageInfo.format, &formatProps );
+		const VkFormatFeatureFlags tilingFeatures = tiling == VK_IMAGE_TILING_LINEAR ? formatProps.linearTilingFeatures : formatProps.optimalTilingFeatures;
+		if ( !( tilingFeatures & VK_FORMAT_FEATURE_TRANSFER_SRC_BIT ) )
+		{
+			flags.bTransferSrc = false;
+			imageInfo.usage &= ~VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+		}
+	}
+
+	m_bTransferSrc = flags.bTransferSrc;
 
 	if ( flags.bFlippable == true && tiling != VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT )
 	{
@@ -2995,23 +3067,36 @@ bool acquire_next_image( void )
 
 static std::atomic<uint64_t> g_currentPresentWaitId = {0u};
 static std::mutex present_wait_lock;
+static std::jthread g_presentWaitThread;
+static constexpr uint64_t k_uPresentWaitShutdownId = ~0ull;
 
 extern void mangoapp_output_update( uint64_t vblanktime );
-static void present_wait_thread_func( void )
+static void present_wait_thread_func( std::stop_token stopToken )
 {
+	pthread_setname_np( pthread_self(), "gamescope-prsnt" );
 	uint64_t present_wait_id = 0;
 
-	while (true)
+	std::stop_callback stopCallback( stopToken, []
 	{
-		g_currentPresentWaitId.wait(present_wait_id);
+		std::unique_lock lock( present_wait_lock );
+		g_currentPresentWaitId = k_uPresentWaitShutdownId;
+		g_currentPresentWaitId.notify_all();
+	} );
+
+	while ( !stopToken.stop_requested() )
+	{
+		g_currentPresentWaitId.wait( present_wait_id );
 
 		// Lock to make sure swapchain destruction is waited on and that
 		// it's for this swapchain.
 		{
-			std::unique_lock lock(present_wait_lock);
+			std::unique_lock lock( present_wait_lock );
 			present_wait_id = g_currentPresentWaitId.load();
 
-			if (present_wait_id != 0)
+			if ( stopToken.stop_requested() )
+				break;
+
+			if ( present_wait_id != 0 )
 			{
 				g_device.vk.WaitForPresentKHR( g_device.device(), g_output.swapChain, present_wait_id, 1'000'000'000lu );
 				uint64_t vblanktime = get_time_in_nanos();
@@ -3020,6 +3105,15 @@ static void present_wait_thread_func( void )
 			}
 		}
 	}
+}
+
+void vulkan_present_wait_shutdown( void )
+{
+	if ( !g_presentWaitThread.joinable() )
+		return;
+
+	g_presentWaitThread.request_stop();
+	g_presentWaitThread.join();
 }
 
 void vulkan_update_swapchain_hdr_metadata( VulkanOutput_t *pOutput )
@@ -3170,18 +3264,10 @@ gamescope::OwningRc<CVulkanTexture> vulkan_create_flat_texture( uint32_t width, 
 	if ( !bRes )
 		return nullptr;
 
-	auto [_dst, offset] = g_device.uploadBufferData( width * height * 4 );
-	uint8_t *dst = (uint8_t *)_dst;
-	for ( uint32_t i = 0; i < width * height * 4; i += 4 )
-	{
-		dst[i + 0] = b;
-		dst[i + 1] = g;
-		dst[i + 2] = r;
-		dst[i + 3] = a;
-	}
+	VkClearColorValue color = { .float32 = { r / 255.0f, g / 255.0f, b / 255.0f, a / 255.0f } };
 
 	auto cmdBuffer = g_device.commandBuffer();
-	cmdBuffer->copyBufferToImage(g_device.uploadBuffer(), offset, 0, texture.get());
+	cmdBuffer->clearImage(texture.get(), color);
 	g_device.submit(std::move(cmdBuffer));
 	g_device.waitIdle();
 
@@ -3306,11 +3392,14 @@ bool vulkan_make_swapchain( VulkanOutput_t *pOutput )
 			return false;
 	}
 
-	VkFenceCreateInfo fenceInfo = {
-		.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
-	};
+	if ( pOutput->acquireFence == VK_NULL_HANDLE )
+	{
+		VkFenceCreateInfo fenceInfo = {
+			.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+		};
 
-	g_device.vk.CreateFence( g_device.device(), &fenceInfo, nullptr, &pOutput->acquireFence );
+		g_device.vk.CreateFence( g_device.device(), &fenceInfo, nullptr, &pOutput->acquireFence );
+	}
 
 	vulkan_update_swapchain_hdr_metadata(pOutput);
 
@@ -3434,6 +3523,42 @@ static bool vulkan_defer_output_images()
 	return !GetBackend()->UsesVulkanSwapchain();
 }
 
+bool vulkan_ensure_8bpc_output_images()
+{
+	VulkanOutput_t *pOutput = &g_output;
+	if ( pOutput->outputImages8bpc.size() == 3 )
+		return true;
+
+	const uint32_t uDRMFormat = pOutput->uOutputFormat == DRM_FORMAT_XBGR2101010 ? DRM_FORMAT_XBGR8888 : DRM_FORMAT_XRGB8888;
+
+	CVulkanTexture::createFlags outputImageflags;
+	outputImageflags.bFlippable = true;
+	outputImageflags.bStorage = true;
+	outputImageflags.bTransferSrc = true;
+	outputImageflags.bSampled = true;
+	outputImageflags.bOutputImage = true;
+
+	uint32_t uOutputWidth = g_nOutputWidth;
+	uint32_t uOutputHeight = g_nOutputHeight;
+	if ( g_uOutputRotation & 1u )
+		std::swap( uOutputWidth, uOutputHeight );
+
+	pOutput->outputImages8bpc.clear();
+	for ( uint32_t i = 0; i < 3; i++ )
+	{
+		gamescope::OwningRc<CVulkanTexture> pImage = new CVulkanTexture();
+		if ( !pImage->BInit( uOutputWidth, uOutputHeight, 1u, uDRMFormat, outputImageflags ) )
+		{
+			vk_log.errorf( "failed to allocate 8-bit output images" );
+			pOutput->outputImages8bpc.clear();
+			return false;
+		}
+		pOutput->outputImages8bpc.push_back( std::move( pImage ) );
+	}
+
+	return true;
+}
+
 static bool vulkan_ensure_output_images()
 {
 	if ( !vulkan_defer_output_images() )
@@ -3450,6 +3575,7 @@ static bool vulkan_ensure_output_images()
 	// A half-made set would pass the check above, so the next use tries again from nothing.
 	pOutput->outputImages.clear();
 	pOutput->outputImagesPartialOverlay.clear();
+	pOutput->outputImages8bpc.clear();
 	return false;
 }
 
@@ -3459,6 +3585,7 @@ bool vulkan_remake_output_images()
 	g_device.waitIdle();
 
 	pOutput->nOutImage = 0;
+	pOutput->outputImages8bpc.clear();
 
 	// Delete screenshot/capture textures to be remade if needed
 	for (auto& pScreenshotTexture : pOutput->pScreenshotTextures)
@@ -3561,11 +3688,26 @@ bool vulkan_make_output()
 	return true;
 }
 
-static void update_tmp_images( uint32_t width, uint32_t height )
+// scRGB needs FP16 range. PQ needs 10 bits and UNORM clamps filter overshoot below 0 before the PQ decode.
+static uint32_t tmp_image_format( GamescopeAppTextureColorspace colorspace )
+{
+	switch ( colorspace )
+	{
+		case GAMESCOPE_APP_TEXTURE_COLORSPACE_SCRGB:
+			return DRM_FORMAT_ABGR16161616F;
+		case GAMESCOPE_APP_TEXTURE_COLORSPACE_HDR10_PQ:
+			return DRM_FORMAT_ABGR2101010;
+		default:
+			return DRM_FORMAT_ARGB8888;
+	}
+}
+
+static void update_tmp_images( uint32_t width, uint32_t height, uint32_t uFormat )
 {
 	if ( g_output.tmpOutput != nullptr
 			&& width == g_output.tmpOutput->width()
-			&& height == g_output.tmpOutput->height() )
+			&& height == g_output.tmpOutput->height()
+			&& uFormat == g_output.tmpOutput->drmFormat() )
 	{
 		return;
 	}
@@ -3575,7 +3717,7 @@ static void update_tmp_images( uint32_t width, uint32_t height )
 	createFlags.bStorage = true;
 
 	g_output.tmpOutput = new CVulkanTexture();
-	bool bSuccess = g_output.tmpOutput->BInit( width, height, 1u, DRM_FORMAT_ARGB8888, createFlags, nullptr );
+	bool bSuccess = g_output.tmpOutput->BInit( width, height, 1u, uFormat, createFlags, nullptr );
 
 	if ( !bSuccess )
 	{
@@ -3665,8 +3807,7 @@ bool vulkan_init( VkInstance instance, VkSurfaceKHR surface )
 
 	if ( GetBackend()->UsesVulkanSwapchain() )
 	{
-		std::thread present_wait_thread( present_wait_thread_func );
-		present_wait_thread.detach();
+		g_presentWaitThread = std::jthread( present_wait_thread_func );
 	}
 
 	s_bInitted = true;
@@ -3680,6 +3821,7 @@ gamescope::OwningRc<CVulkanTexture> vulkan_create_texture_from_dmabuf( struct wl
 
 	CVulkanTexture::createFlags texCreateFlags;
 	texCreateFlags.bSampled = true;
+	texCreateFlags.bTransferSrc = true;
 
 	//fprintf(stderr, "pDMA->width: %d pDMA->height: %d pDMA->format: 0x%x pDMA->modifier: 0x%lx pDMA->n_planes: %d\n",
 	//	pDMA->width, pDMA->height, pDMA->format, pDMA->modifier, pDMA->n_planes);
@@ -3941,10 +4083,25 @@ struct EasuPushData_t
 	uvec4_t Const1;
 	uvec4_t Const2;
 	uvec4_t Const3;
+	glm::mat3x4 ctm;
 
-	EasuPushData_t(uint32_t inputX, uint32_t inputY, uint32_t tempX, uint32_t tempY)
+	EasuPushData_t(const FrameInfo_t::Layer_t *layer, uint32_t inputX, uint32_t inputY, uint32_t tempX, uint32_t tempY)
 	{
 		FsrEasuCon(&Const0.x, &Const1.x, &Const2.x, &Const3.x, inputX, inputY, inputX, inputY, tempX, tempY);
+
+		if (layer->ctm)
+		{
+			ctm = layer->ctm->View<glm::mat3x4>();
+		}
+		else
+		{
+			ctm = glm::mat3x4
+			{
+				1, 0, 0, 0,
+				0, 1, 0, 0,
+				0, 0, 1, 0
+			};
+		}
 	}
 };
 
@@ -4039,7 +4196,7 @@ struct NisPushData_t
 {
 	NISConfig nisConfig;
 
-	NisPushData_t(uint32_t inputX, uint32_t inputY, uint32_t tempX, uint32_t tempY, float sharpness)
+	NisPushData_t(uint32_t inputX, uint32_t inputY, uint32_t tempX, uint32_t tempY, float sharpness, NISHDRMode hdrMode)
 	{
 		NVScalerUpdateConfig(
 			nisConfig, sharpness,
@@ -4048,7 +4205,8 @@ struct NisPushData_t
 			inputX, inputY,
 			0, 0,
 			tempX, tempY,
-			tempX, tempY);
+			tempX, tempY,
+			hdrMode);
 	}
 };
 #pragma pack(pop)
@@ -4350,8 +4508,12 @@ std::optional<uint64_t> vulkan_composite( struct FrameInfo_t *frameInfo, gamesco
 	gamescope::Rc<CVulkanTexture> compositeImage;
 	if ( pOutputOverride )
 		compositeImage = pOutputOverride;
+	else if ( partial )
+		compositeImage = g_output.outputImagesPartialOverlay[ g_output.nOutImage ];
+	else if ( frameInfo->output8bpc )
+		compositeImage = g_output.outputImages8bpc[ g_output.nOutImage ];
 	else
-		compositeImage = partial ? g_output.outputImagesPartialOverlay[ g_output.nOutImage ] : g_output.outputImages[ g_output.nOutImage ];
+		compositeImage = g_output.outputImages[ g_output.nOutImage ];
 
 	// Overrides (screenshots, upscale cache) are logical-sized, so never rotated.
 	const uint32_t uOutputRotation = pOutputOverride ? 0u : g_uOutputRotation;
@@ -4359,6 +4521,15 @@ std::optional<uint64_t> vulkan_composite( struct FrameInfo_t *frameInfo, gamesco
 	// The pre-emptive upscale is the only caller that brings its own command buffer.
 	const bool bPreemptiveUpscale = pOutputOverride != nullptr && pInCommandBuffer != nullptr;
 	auto cmdBuffer = pInCommandBuffer ? std::move( pInCommandBuffer ) : g_device.commandBuffer();
+
+	// Subsurfaces and popups are fenced by the client's acquire point. Wait on it on
+	// the GPU rather than on this thread to avoid stalling the compositor.
+	for ( int i = 0; i < frameInfo->layers.count(); i++ )
+	{
+		const FrameInfo_t::Layer_t &layer = frameInfo->layers.get( i );
+		if ( layer.acquirePoint )
+			cmdBuffer->AddDependency( layer.acquirePoint->GetTimeline()->ToVkSemaphore(), layer.acquirePoint->GetPoint() );
+	}
 
 	const std::optional<uint32_t> oTimingSlot = CompositeTimingBegin( cmdBuffer.get() );
 
@@ -4373,9 +4544,13 @@ std::optional<uint64_t> vulkan_composite( struct FrameInfo_t *frameInfo, gamesco
 		uint32_t tempX = frameInfo->layers.get( 0 ).integerWidth();
 		uint32_t tempY = frameInfo->layers.get( 0 ).integerHeight();
 
-		update_tmp_images(tempX, tempY);
+		// EASU leaves HDR as PQ, so 10 bits holds it at the bandwidth of 8.
+		update_tmp_images(tempX, tempY, ColorspaceIsHDR( frameInfo->layers.get( 0 ).colorspace ) ? DRM_FORMAT_ABGR2101010 : DRM_FORMAT_ARGB8888);
 
-		cmdBuffer->bindPipeline(g_device.pipeline(frameInfo->useSGSRLayer0 ? SHADER_TYPE_SGSR : SHADER_TYPE_EASU));
+		if ( frameInfo->useSGSRLayer0 )
+			cmdBuffer->bindPipeline(g_device.pipeline(SHADER_TYPE_SGSR));
+		else
+			cmdBuffer->bindPipeline(g_device.pipeline(SHADER_TYPE_EASU, 1, 0, 0, frameInfo->layers.get( 0 ).colorspace));
 		cmdBuffer->bindTarget(g_output.tmpOutput);
 		cmdBuffer->bindTexture(0, frameInfo->layers.get( 0 ).tex);
 		cmdBuffer->setTextureSrgb(0, true);
@@ -4384,7 +4559,7 @@ std::optional<uint64_t> vulkan_composite( struct FrameInfo_t *frameInfo, gamesco
 		if ( frameInfo->useSGSRLayer0 )
 			cmdBuffer->uploadConstants<SgsrPushData_t>(tempX, tempY);
 		else
-			cmdBuffer->uploadConstants<EasuPushData_t>(inputX, inputY, tempX, tempY);
+			cmdBuffer->uploadConstants<EasuPushData_t>(&frameInfo->layers.get( 0 ), inputX, inputY, tempX, tempY);
 
 		int pixelsPerGroup = 16;
 
@@ -4412,11 +4587,14 @@ std::optional<uint64_t> vulkan_composite( struct FrameInfo_t *frameInfo, gamesco
 		uint32_t tempX = frameInfo->layers.get( 0 ).integerWidth();
 		uint32_t tempY = frameInfo->layers.get( 0 ).integerHeight();
 
-		update_tmp_images(tempX, tempY);
+		update_tmp_images(tempX, tempY, tmp_image_format(frameInfo->layers.get( 0 ).colorspace));
 
 		float nisSharpness = (20 - frameInfo->nUpscaleSharpness) / 20.0f;
 
-		cmdBuffer->bindPipeline(g_device.pipeline(SHADER_TYPE_NIS));
+		// The SDR luma ramp bottoms out at 0.9, which is 72 nits in scRGB.
+		const bool bNisLinearHdr = frameInfo->layers.get( 0 ).colorspace == GAMESCOPE_APP_TEXTURE_COLORSPACE_SCRGB;
+
+		cmdBuffer->bindPipeline(g_device.pipeline(bNisLinearHdr ? SHADER_TYPE_NIS_HDR_LINEAR : SHADER_TYPE_NIS));
 		cmdBuffer->bindTarget(g_output.tmpOutput);
 		cmdBuffer->bindTexture(0, frameInfo->layers.get( 0 ).tex);
 		cmdBuffer->setTextureSrgb(0, true);
@@ -4428,7 +4606,8 @@ std::optional<uint64_t> vulkan_composite( struct FrameInfo_t *frameInfo, gamesco
 		cmdBuffer->bindTexture(VKR_NIS_COEF_USM_SLOT, g_output.nisUsmImage);
 		cmdBuffer->setSamplerUnnormalized(VKR_NIS_COEF_USM_SLOT, false);
 		cmdBuffer->setSamplerNearest(VKR_NIS_COEF_USM_SLOT, false);
-		cmdBuffer->uploadConstants<NisPushData_t>(inputX, inputY, tempX, tempY, nisSharpness);
+		// NISHDRMode{} is None, which X11's None macro hides.
+		cmdBuffer->uploadConstants<NisPushData_t>(inputX, inputY, tempX, tempY, nisSharpness, bNisLinearHdr ? NISHDRMode::Linear : NISHDRMode{});
 
 		int pixelsPerGroupX = 32;
 		int pixelsPerGroupY = 24;
@@ -4451,14 +4630,18 @@ std::optional<uint64_t> vulkan_composite( struct FrameInfo_t *frameInfo, gamesco
 	}
 	else if ( frameInfo->blurLayer0 )
 	{
-		update_tmp_images(currentOutputWidth, currentOutputHeight);
+		update_tmp_images(currentOutputWidth, currentOutputHeight, tmp_image_format(frameInfo->layers.get( 0 ).colorspace));
 
 		ShaderType type = SHADER_TYPE_BLUR_FIRST_PASS;
 
 		uint32_t blur_layer_count = 1;
 		// Also blur the override on top if we have one.
-		if (frameInfo->layers.count() >= 2 && frameInfo->layers.get( 1 ).zpos == g_zposOverride)
-			blur_layer_count++;
+		for ( uint32_t i = 1; i < (uint32_t)frameInfo->layers.count(); i++ )
+		{
+			if ( frameInfo->layers.get( i ).zpos > (int)g_zposOverride )
+				break;
+			blur_layer_count = i + 1;
+		}
 
 		cmdBuffer->bindPipeline(g_device.pipeline(type, blur_layer_count, frameInfo->ycbcrMask() & 0x3u, 0, frameInfo->colorspaceMask(), outputTF ));
 		cmdBuffer->bindTarget(g_output.tmpOutput);
@@ -4630,8 +4813,12 @@ bool vulkan_format_supports_features(VkFormat format, VkFormatFeatureFlags featu
 	return false;
 }
 
-gamescope::Rc<CVulkanTexture> vulkan_get_last_output_image( bool partial, bool defer )
+gamescope::Rc<CVulkanTexture> vulkan_get_last_output_image( bool partial, bool defer, bool b8bpc )
 {
+	// A remake drops the deferred images until the next composite makes them.
+	if ( g_output.outputImages.empty() )
+		return nullptr;
+
 	// Get previous image ( +2 )
 	// 1 2 3
 	//   |
@@ -4653,6 +4840,8 @@ gamescope::Rc<CVulkanTexture> vulkan_get_last_output_image( bool partial, bool d
 		return g_output.outputImagesPartialOverlay[ nOutImage ];
 	}
 
+	if ( b8bpc )
+		return g_output.outputImages8bpc.empty() ? nullptr : g_output.outputImages8bpc[ nOutImage ];
 
 	return g_output.outputImages[ nOutImage ];
 }
@@ -4812,6 +5001,7 @@ gamescope::OwningRc<CVulkanTexture> vulkan_create_texture_from_wlr_buffer( struc
 	gamescope::OwningRc<CVulkanTexture> pTex = new CVulkanTexture();
 	CVulkanTexture::createFlags texCreateFlags;
 	texCreateFlags.bSampled = true;
+	texCreateFlags.bTransferSrc = true;
 	texCreateFlags.bTransferDst = true;
 	texCreateFlags.bFlippable = true;
 	if ( pTex->BInit( width, height, 1u, drmFormat, texCreateFlags, nullptr, 0, 0, nullptr, pBackendFb ) == false )

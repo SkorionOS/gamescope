@@ -126,6 +126,7 @@ namespace gamescope
 		CSDLBackend *m_pBackend = nullptr;
 		SDL_Window *m_pWindow = nullptr;
 		VkSurfaceKHR m_pVkSurface = VK_NULL_HANDLE;
+		uint32_t m_uPresentedShowSerial = 0u;
 		BackendConnectorHDRInfo m_HDRInfo{};
 	};
 
@@ -163,6 +164,7 @@ namespace gamescope
 
         virtual bool SupportsTearing() const override;
 		virtual bool UsesVulkanSwapchain() const override;
+		virtual bool SupportsIndependentRefresh() const override { return true; }
 
 		virtual bool IsSessionBased() const override;
 		virtual bool SupportsExplicitSync() const override;
@@ -182,6 +184,9 @@ namespace gamescope
         void SetTitle( std::shared_ptr<std::string> szTitle );
         void SetIcon( std::shared_ptr<std::vector<uint32_t>> uIconPixels );
         void SetSelection( std::shared_ptr<std::string> szContents, GamescopeSelection eSelection );
+
+		uint32_t GetShowSerial() const { return m_uShowSerial; }
+		std::mutex &GetPresentMutex() { return m_PresentMutex; }
 	protected:
 		virtual void OnBackendBlobDestroyed( BackendBlob *pBlob ) override;
 	private:
@@ -190,7 +195,9 @@ namespace gamescope
 		uint32_t GetUserEventIndex( SDLCustomEvents eEvent ) const;
 		void PushUserEvent( SDLCustomEvents eEvent );
 
-		bool m_bShown = false;
+		uint32_t m_uShowCount = 0u;
+		std::atomic<uint32_t> m_uShowSerial = { 0u };
+		std::mutex m_PresentMutex;
 		CSDLConnector m_Connector; // Window.
 		uint32_t m_uUserEventIdBase = 0u;
 		std::vector<const char *> m_pszInstanceExtensions;
@@ -341,6 +348,23 @@ namespace gamescope
 
 	int CSDLConnector::Present( const FrameInfo_t *pFrameInfo, bool bAsync )
 	{
+		std::scoped_lock lock{ m_pBackend->GetPresentMutex() };
+
+		// Hidden windows can strand FIFO frame callbacks.
+		const uint32_t uShowSerial = m_pBackend->GetShowSerial();
+		if ( !uShowSerial )
+			return 0;
+
+		if ( uShowSerial != m_uPresentedShowSerial )
+		{
+			vulkan_remake_swapchain();
+
+			while ( !acquire_next_image() )
+				vulkan_remake_swapchain();
+
+			m_uPresentedShowSerial = uShowSerial;
+		}
+
 		// TODO: Resolve const crap
 		std::optional oCompositeResult = vulkan_composite( (FrameInfo_t *)pFrameInfo, nullptr, false );
 		if ( !oCompositeResult )
@@ -690,6 +714,7 @@ namespace gamescope
 							event.motion.y / float(g_nOutputHeightPts),
 							0,
 							fake_timestamp );
+						wlserver_touchframe();
 						wlserver_unlock();
 					}
 				}
@@ -718,6 +743,7 @@ namespace gamescope
 				{
 					wlserver_lock();
 					wlserver_touchmotion( event.tfinger.x, event.tfinger.y, event.tfinger.fingerId, fake_timestamp );
+					wlserver_touchframe();
 					wlserver_unlock();
 				}
 				break;
@@ -726,6 +752,7 @@ namespace gamescope
 				{
 					wlserver_lock();
 					wlserver_touchdown( event.tfinger.x, event.tfinger.y, event.tfinger.fingerId, fake_timestamp );
+					wlserver_touchframe();
 					wlserver_unlock();
 				}
 				break;
@@ -734,6 +761,7 @@ namespace gamescope
 				{
 					wlserver_lock();
 					wlserver_touchup( event.tfinger.fingerId, fake_timestamp );
+					wlserver_touchframe();
 					wlserver_unlock();
 				}
 				break;
@@ -745,7 +773,7 @@ namespace gamescope
 					if ( event.key.keysym.mod & KMOD_LGUI )
 					{
 						uint32_t key = SDLScancodeToLinuxKey( event.key.keysym.scancode );
-						const uint32_t shortcutKeys[] = {KEY_F, KEY_N, KEY_B, KEY_U, KEY_Y, KEY_I, KEY_O, KEY_S, KEY_G};
+						const uint32_t shortcutKeys[] = {KEY_F, KEY_N, KEY_B, KEY_U, KEY_Y, KEY_T, KEY_I, KEY_O, KEY_S, KEY_G};
 						const bool isShortcutKey = std::find(std::begin(shortcutKeys), std::end(shortcutKeys), key) != std::end(shortcutKeys);
 						if ( isShortcutKey )
 						{
@@ -780,6 +808,10 @@ namespace gamescope
 							case KEY_Y:
 								g_wantedUpscaleFilter = (g_wantedUpscaleFilter == GamescopeUpscaleFilter::NIS) ? 
 									GamescopeUpscaleFilter::LINEAR : GamescopeUpscaleFilter::NIS;
+								break;
+							case KEY_T:
+								g_wantedUpscaleFilter = (g_wantedUpscaleFilter == GamescopeUpscaleFilter::SGSR) ?
+									GamescopeUpscaleFilter::LINEAR : GamescopeUpscaleFilter::SGSR;
 								break;
 							case KEY_I:
 								g_upscaleFilterSharpness = std::min(20, g_upscaleFilterSharpness + 1);
@@ -880,16 +912,19 @@ namespace gamescope
 						if ( steamMode )
 							bVisible |= !g_bFirstFrame;
 
-						if ( m_bShown != bVisible )
+						if ( ( m_uShowSerial != 0u ) != bVisible )
 						{
-							m_bShown = bVisible;
-
-							if ( m_bShown )
+							if ( bVisible )
 							{
 								SDL_ShowWindow( m_Connector.GetSDLWindow() );
+								m_uShowSerial = ++m_uShowCount;
+								// Frames painted while hidden were dropped.
+								force_repaint();
 							}
 							else
 							{
+								std::scoped_lock lock{ m_PresentMutex };
+								m_uShowSerial = 0u;
 								SDL_HideWindow( m_Connector.GetSDLWindow() );
 							}
 						}

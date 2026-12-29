@@ -19,21 +19,23 @@ jobs:
             libxtst libxkbcommon libdrm libinput wayland-protocols benchmark \
             xorg-xwayland pipewire cmake \
             libavif libheif aom rav1e libdecor libxdamage \
-            luajit \
+            luajit libei glm python vulkan-icd-loader \
             catch2 gcovr
       - uses: actions/checkout@v6
         with:
           submodules: true
-      - name: Build with gcc
+      - name: Build and test SKOS package configuration with gcc
         run: |
           export CC=gcc CXX=g++
-          meson setup build-gcc/ -Dinput_emulation=disabled --werror --auto-features=enabled
+          meson setup build-gcc/ -Dinput_emulation=enabled -Dforce_fallback_for=glm,stb,libdisplay-info,libliftoff,vkroots,wlroots --werror --auto-features=enabled
           ninja -C build-gcc/
-      - name: Build with gcc (no vr)
+          meson test -C build-gcc/ --suite gamescope --print-errorlogs
+      - name: Build and test with gcc + ASan (no vr)
         run: |
           export CC=gcc CXX=g++
-          meson setup build-gcc-novr/ -Dinput_emulation=disabled -Denable_openvr_support=false --werror --auto-features=enabled
+          meson setup build-gcc-novr/ -Dinput_emulation=disabled -Denable_openvr_support=false --werror --auto-features=enabled -Db_sanitize=address
           ninja -C build-gcc-novr/
+          ASAN_OPTIONS=detect_leaks=0 meson test -C build-gcc-novr/ --suite gamescope -v
 #      - name: Build with clang
 #        run: |
 #          export CC=clang CXX=clang++

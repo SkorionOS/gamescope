@@ -148,7 +148,7 @@ struct Properties {
 };
 struct Object { Properties properties; auto &GetProperties() { return properties; } };
 struct drm_t { Object *pPrimaryPlane = nullptr, *pCRTC = nullptr; };
-bool g_bForceDisableColorMgmt = false;
+bool g_bForceDisableColorMgmt = false, g_bSupportsColorPipeline = false;
 ''' + functions + r'''
 int main() {
     drm_t drm;
@@ -163,6 +163,9 @@ int main() {
         assert(drm_supports_color_mgmt(&drm) == ((mask & 31) == 31));
         assert(drm_supports_srgb_to_pq(&drm) == (mask == 127));
     }
+    g_bSupportsColorPipeline = true;
+    assert(!drm_supports_color_mgmt(&drm) && !drm_supports_srgb_to_pq(&drm));
+    g_bSupportsColorPipeline = false;
     drm.pCRTC = nullptr;
     assert(drm_supports_color_mgmt(&drm) && !drm_supports_srgb_to_pq(&drm));
     g_bForceDisableColorMgmt = true;
@@ -182,6 +185,11 @@ struct ColorState {
 };
 struct ColorMgmt { ColorState pending, current; } g_ColorMgmt;
 bool color_support = false, blend_support = false;
+bool color_pipeline = false, pq_regamma = false;
+struct drm_t {} g_DRM;
+constexpr int AMDGPU_TRANSFER_FUNCTION_PQ_EOTF = 1;
+bool drm_supports_color_pipeline(drm_t *) { return color_pipeline; }
+bool drm_can_regamma(drm_t *, int tf) { assert(tf == AMDGPU_TRANSFER_FUNCTION_PQ_EOTF); return pq_regamma; }
 bool SupportsColorManagement() { return color_support; }
 bool SupportsSRGBtoPQ() { return blend_support; }
 bool g_bOutputHDREnabled = false, g_bHDRItmEnable = false;
@@ -193,6 +201,7 @@ struct Frame {
         Layer &get(int) { return base; }
     } layers;
     EOTF outputEncodingEOTF = EOTF_Gamma22;
+    bool applyOutputColorMgmt = true;
 };
 bool needs_composite(Frame *pFrameInfo) {
     bool bNeedsFullComposite = false;
@@ -227,6 +236,12 @@ int main() {
     assert(!needs_composite(&frame));
     frame.layers.size = 2;
     assert(needs_composite(&frame));
+    // New upstream pipeline must use the regamma capability instead of legacy blend props.
+    color_pipeline = true;
+    assert(needs_composite(&frame));
+    pq_regamma = true;
+    assert(!needs_composite(&frame));
+    pq_regamma = color_pipeline = false;
     blend_support = true;
     assert(!needs_composite(&frame));
     g_bHDRItmEnable = true;

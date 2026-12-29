@@ -263,7 +263,8 @@ namespace gamescope
             uint32_t uMaxFullFrameLuminance );
         static const frog_color_managed_surface_listener s_FrogColorManagedSurfaceListener;
 
-        void Wayland_WPColorManagementSurfaceFeedback_PreferredChanged( wp_color_management_surface_feedback_v1 *pColorManagementSurface, unsigned int data );
+        void Wayland_WPColorManagementSurfaceFeedback_PreferredChanged( wp_color_management_surface_feedback_v1 *pColorManagementSurface, uint32_t identity );
+        void Wayland_WPColorManagementSurfaceFeedback_PreferredChanged2( wp_color_management_surface_feedback_v1 *pColorManagementSurface, uint32_t identity_hi, uint32_t identity_lo );
         static const wp_color_management_surface_feedback_v1_listener s_WPColorManagementSurfaceListener;
         void UpdateWPPreferredColorManagement();
 
@@ -339,6 +340,7 @@ namespace gamescope
     const wp_color_management_surface_feedback_v1_listener CWaylandPlane::s_WPColorManagementSurfaceListener =
     {
         .preferred_changed = WAYLAND_USERDATA_TO_THIS( CWaylandPlane, Wayland_WPColorManagementSurfaceFeedback_PreferredChanged ),
+        .preferred_changed2 = WAYLAND_USERDATA_TO_THIS( CWaylandPlane, Wayland_WPColorManagementSurfaceFeedback_PreferredChanged2 ),
     };
     const wp_image_description_info_v1_listener CWaylandPlane::s_ImageDescriptionInfoListener =
     {
@@ -615,6 +617,7 @@ namespace gamescope
         void Wayland_Touch_Down( wl_touch *pTouch, uint32_t uSerial, uint32_t uTime, wl_surface *pSurface, int32_t nId, wl_fixed_t fX, wl_fixed_t fY );
         void Wayland_Touch_Up( wl_touch *pTouch, uint32_t uSerial, uint32_t uTime, int32_t nId );
         void Wayland_Touch_Motion( wl_touch *pTouch, uint32_t uTime, int32_t nId, wl_fixed_t fX, wl_fixed_t fY );
+        void Wayland_Touch_Frame( wl_touch *pTouch );
         void Wayland_Touch_Cancel( wl_touch *pTouch );
         static const wl_touch_listener s_TouchListener;
     };
@@ -659,7 +662,7 @@ namespace gamescope
         .down        = WAYLAND_USERDATA_TO_THIS( CWaylandInputThread, Wayland_Touch_Down ),
         .up          = WAYLAND_USERDATA_TO_THIS( CWaylandInputThread, Wayland_Touch_Up ),
         .motion      = WAYLAND_USERDATA_TO_THIS( CWaylandInputThread, Wayland_Touch_Motion ),
-        .frame       = WAYLAND_NULL(),
+        .frame       = WAYLAND_USERDATA_TO_THIS( CWaylandInputThread, Wayland_Touch_Frame ),
         .cancel      = WAYLAND_USERDATA_TO_THIS( CWaylandInputThread, Wayland_Touch_Cancel ),
         .shape       = WAYLAND_NULL(),
         .orientation = WAYLAND_NULL(),
@@ -698,6 +701,7 @@ namespace gamescope
 
         virtual bool SupportsTearing() const override;
         virtual bool UsesVulkanSwapchain() const override;
+        virtual bool SupportsIndependentRefresh() const override { return true; }
 
         virtual bool IsSessionBased() const override;
         virtual bool SupportsExplicitSync() const override;
@@ -716,6 +720,7 @@ namespace gamescope
         wl_surface *CursorInfoToSurface( const std::shared_ptr<INestedHints::CursorInfo> &info );
 
         bool SupportsColorManagement() const;
+        bool SupportsWindowsBT2100() const;
 
         void SetCursorImage( std::shared_ptr<INestedHints::CursorInfo> info );
         void SetRelativeMouseMode( wl_surface *pSurface, bool bRelative );
@@ -850,6 +855,7 @@ namespace gamescope
             std::vector<wp_color_manager_v1_feature> eFeatures;
 
             bool bSupportsGamescopeColorManagement = false; // Has everything we want and need?
+            bool bSupportsWindowsBT2100 = false;
         } m_WPColorManagerFeatures;
 
         std::unordered_map<wl_output *, WaylandOutputInfo> m_pOutputs;
@@ -1002,6 +1008,9 @@ namespace gamescope
 
         xdg_log.debugf( "buffer_release: %p", pBuffer );
 
+        if ( this == m_pBackend->GetBlackFb() )
+            return;
+
         OnCompositorRelease();
     }
 
@@ -1128,8 +1137,6 @@ namespace gamescope
                 uint32_t uCurrentPlane = 0;
                 if ( bNeedsBacking )
                 {
-                    m_pBackend->GetBlackFb()->OnCompositorAcquire();
-
                     CWaylandPlane *pPlane = &m_Planes[uCurrentPlane++];
                     pPlane->Present(
                         WaylandPlaneState
@@ -1516,6 +1523,10 @@ namespace gamescope
                     {
                         m_pCurrentImageDescription = wp_color_manager_v1_create_windows_scrgb( m_pBackend->GetWPColorManager() );
                     }
+                    else if ( oState->eColorspace == GAMESCOPE_APP_TEXTURE_COLORSPACE_HDR10_PQ && m_pBackend->SupportsWindowsBT2100() )
+                    {
+                        m_pCurrentImageDescription = wp_color_manager_v1_create_windows_bt2100( m_pBackend->GetWPColorManager() );
+                    }
                     else if ( oState->eColorspace == GAMESCOPE_APP_TEXTURE_COLORSPACE_HDR10_PQ )
                     {
                         wp_image_description_creator_params_v1 *pParams = wp_color_manager_v1_create_parametric_creator( m_pBackend->GetWPColorManager() );
@@ -1542,15 +1553,15 @@ namespace gamescope
                             const hdr_metadata_infoframe *pInfoframe = &m_ColorState->pHDRMetadata->View<hdr_output_metadata>().hdmi_metadata_type1;
 
                             wp_image_description_creator_params_v1_set_mastering_display_primaries( pParams,
-                                // Rescale...
-                                (((int32_t)pInfoframe->display_primaries[0].x) * 1'000'000) / 0xC350,
-                                (((int32_t)pInfoframe->display_primaries[0].y) * 1'000'000) / 0xC350,
-                                (((int32_t)pInfoframe->display_primaries[1].x) * 1'000'000) / 0xC350,
-                                (((int32_t)pInfoframe->display_primaries[1].y) * 1'000'000) / 0xC350,
-                                (((int32_t)pInfoframe->display_primaries[2].x) * 1'000'000) / 0xC350,
-                                (((int32_t)pInfoframe->display_primaries[2].y) * 1'000'000) / 0xC350,
-                                (((int32_t)pInfoframe->white_point.x) * 1'000'000) / 0xC350,
-                                (((int32_t)pInfoframe->white_point.y) * 1'000'000) / 0xC350);
+                                // Infoframe chromaticities are in 1/50000 units, the protocol wants 1/1000000.
+                                pInfoframe->display_primaries[0].x * 20,
+                                pInfoframe->display_primaries[0].y * 20,
+                                pInfoframe->display_primaries[1].x * 20,
+                                pInfoframe->display_primaries[1].y * 20,
+                                pInfoframe->display_primaries[2].x * 20,
+                                pInfoframe->display_primaries[2].y * 20,
+                                pInfoframe->white_point.x * 20,
+                                pInfoframe->white_point.y * 20);
 
                             wp_image_description_creator_params_v1_set_mastering_luminance( pParams,
                                 pInfoframe->min_display_mastering_luminance,
@@ -1893,6 +1904,11 @@ namespace gamescope
         UpdateWPPreferredColorManagement();
     }
 
+    void CWaylandPlane::Wayland_WPColorManagementSurfaceFeedback_PreferredChanged2( wp_color_management_surface_feedback_v1 *pColorManagementSurface, uint32_t identity_hi, uint32_t identity_lo )
+    {
+        UpdateWPPreferredColorManagement();
+    }
+
     void CWaylandPlane::UpdateWPPreferredColorManagement()
     {
         if ( m_pParent )
@@ -2103,7 +2119,13 @@ namespace gamescope
 
             if ( m_WPColorManagerFeatures.bSupportsGamescopeColorManagement )
             {
+                m_WPColorManagerFeatures.bSupportsWindowsBT2100 = Algorithm::Contains(m_WPColorManagerFeatures.eFeatures, WP_COLOR_MANAGER_V1_FEATURE_WINDOWS_BT2100);
                 // HDR10.
+                if ( m_WPColorManagerFeatures.bSupportsWindowsBT2100 )
+                {
+                    m_pWPImageDescriptions[ GAMESCOPE_APP_TEXTURE_COLORSPACE_HDR10_PQ ] = wp_color_manager_v1_create_windows_bt2100( m_pWPColorManager );
+                }
+                else
                 {
                     wp_image_description_creator_params_v1 *pParams = wp_color_manager_v1_create_parametric_creator( m_pWPColorManager );
                     wp_image_description_creator_params_v1_set_primaries_named( pParams, WP_COLOR_MANAGER_V1_PRIMARIES_BT2020 );
@@ -2453,6 +2475,11 @@ namespace gamescope
         return m_pFrogColorMgmtFactory != nullptr || ( m_pWPColorManager != nullptr && m_WPColorManagerFeatures.bSupportsGamescopeColorManagement );
     }
 
+    bool CWaylandBackend::SupportsWindowsBT2100() const
+    {
+        return m_WPColorManagerFeatures.bSupportsWindowsBT2100;
+    }
+
     void CWaylandBackend::SetCursorImage( std::shared_ptr<INestedHints::CursorInfo> info )
     {
         m_pCursorInfo = info;
@@ -2506,29 +2533,22 @@ namespace gamescope
 
     void CWaylandBackend::UpdateCursor()
     {
-        bool bUseHostCursor = false;
-
-        if ( !m_pPointer )
+        // Skip if we don't have a pointer or if the pointer isn't over a gamescope plane (libdecor frame)
+        if ( !m_pPointer || !m_bMouseEntered )
             return;
 
-		if ( cv_wayland_mouse_warp_without_keyboard_focus )
-			bUseHostCursor = m_bPointerLocked && !m_bKeyboardEntered && m_pDefaultCursorSurface;
-		else
-			bUseHostCursor = !m_bKeyboardEntered && m_pDefaultCursorSurface;
+        bool bUseHostCursor = !m_bKeyboardEntered;
+        bool bShowCursor = !m_bPointerLocked;
 
-        if ( bUseHostCursor )
-        {
+        if ( cv_wayland_mouse_warp_without_keyboard_focus )
+            bUseHostCursor &= m_bPointerLocked;
+
+        if ( bUseHostCursor && m_pDefaultCursorSurface )
             wl_pointer_set_cursor( m_pPointer, m_uPointerEnterSerial, m_pDefaultCursorSurface, m_pDefaultCursorInfo->uXHotspot, m_pDefaultCursorInfo->uYHotspot );
-        }
+        else if ( bShowCursor && m_pCursorSurface )
+            wl_pointer_set_cursor( m_pPointer, m_uPointerEnterSerial, m_pCursorSurface, m_pCursorInfo->uXHotspot, m_pCursorInfo->uYHotspot );
         else
-        {
-			bool bHideCursor = m_bPointerLocked || !m_pCursorSurface;
-
-            if ( bHideCursor )
-                wl_pointer_set_cursor( m_pPointer, m_uPointerEnterSerial, nullptr, 0, 0 );
-            else
-                wl_pointer_set_cursor( m_pPointer, m_uPointerEnterSerial, m_pCursorSurface, m_pCursorInfo->uXHotspot, m_pCursorInfo->uYHotspot );
-        }
+            wl_pointer_set_cursor( m_pPointer, m_uPointerEnterSerial, nullptr, 0, 0 );
     }
 
     /////////////////////
@@ -2596,7 +2616,7 @@ namespace gamescope
         }
         else if ( !strcmp( pInterface, wp_color_manager_v1_interface.name ) )
         {
-            m_pWPColorManager = (wp_color_manager_v1 *)wl_registry_bind( pRegistry, uName, &wp_color_manager_v1_interface, 1u );
+            m_pWPColorManager = (wp_color_manager_v1 *)wl_registry_bind( pRegistry, uName, &wp_color_manager_v1_interface, std::min(3u, uVersion) );
             wp_color_manager_v1_add_listener( m_pWPColorManager, &s_WPColorManagerListener, this );
         }
         else if ( !strcmp( pInterface, zwp_pointer_constraints_v1_interface.name ) )
@@ -2949,6 +2969,9 @@ namespace gamescope
                 LogDisplayError( "Failed to read events on input thread", m_pBackend->GetDisplay() );
                 abort();
             }
+
+            // Reading also queues releases and presentation feedback for steamcompmgr.
+            nudge_steamcompmgr();
         }
     }
 
@@ -2992,6 +3015,7 @@ namespace gamescope
             case KEY_B:
             case KEY_U:
             case KEY_Y:
+            case KEY_T:
             case KEY_I:
             case KEY_O:
             case KEY_S:
@@ -3053,6 +3077,11 @@ namespace gamescope
             case KEY_Y:
                 g_wantedUpscaleFilter = ( g_wantedUpscaleFilter == GamescopeUpscaleFilter::NIS ) ?
                     GamescopeUpscaleFilter::LINEAR : GamescopeUpscaleFilter::NIS;
+                break;
+
+            case KEY_T:
+                g_wantedUpscaleFilter = ( g_wantedUpscaleFilter == GamescopeUpscaleFilter::SGSR ) ?
+                    GamescopeUpscaleFilter::LINEAR : GamescopeUpscaleFilter::SGSR;
                 break;
 
             case KEY_I:
@@ -3217,6 +3246,7 @@ namespace gamescope
 
         wlserver_lock();
         wlserver_touchmotion( flX, flY, 0, ++m_uFakeTimestamp );
+        wlserver_touchframe();
         wlserver_unlock();
     }
     void CWaylandInputThread::Wayland_Pointer_Button( wl_pointer *pPointer, uint32_t uSerial, uint32_t uTime, uint32_t uButton, uint32_t uState )
@@ -3392,7 +3422,7 @@ namespace gamescope
 
     // Touch
 
-    static std::pair<double, double> TouchToOutput( const WaylandPlaneState &state, wl_fixed_t fX, wl_fixed_t fY )
+    static glm::dvec2 TouchToOutput( const WaylandPlaneState &state, wl_fixed_t fX, wl_fixed_t fY )
     {
         double flX = ( wl_fixed_to_double( fX ) * state.uFractionalScale / 120.0 + state.nDestX ) / g_nOutputWidth;
         double flY = ( wl_fixed_to_double( fY ) * state.uFractionalScale / 120.0 + state.nDestY ) / g_nOutputHeight;
@@ -3413,10 +3443,10 @@ namespace gamescope
             return;
 
         m_TouchPlaneStates[ nId ] = *oState;
-        auto [ flX, flY ] = TouchToOutput( *oState, fX, fY );
+        glm::dvec2 vecPos = TouchToOutput( *oState, fX, fY );
 
         wlserver_lock();
-        wlserver_touchdown( flX, flY, nId, ++m_uFakeTimestamp );
+        wlserver_touchdown( vecPos.x, vecPos.y, nId, ++m_uFakeTimestamp );
         wlserver_unlock();
     }
     void CWaylandInputThread::Wayland_Touch_Up( wl_touch *pTouch, uint32_t uSerial, uint32_t uTime, int32_t nId )
@@ -3435,10 +3465,16 @@ namespace gamescope
         if ( iter == m_TouchPlaneStates.end() )
             return;
 
-        auto [ flX, flY ] = TouchToOutput( iter->second, fX, fY );
+        glm::dvec2 vecPos = TouchToOutput( iter->second, fX, fY );
 
         wlserver_lock();
-        wlserver_touchmotion( flX, flY, nId, ++m_uFakeTimestamp );
+        wlserver_touchmotion( vecPos.x, vecPos.y, nId, ++m_uFakeTimestamp );
+        wlserver_unlock();
+    }
+    void CWaylandInputThread::Wayland_Touch_Frame( wl_touch *pTouch )
+    {
+        wlserver_lock();
+        wlserver_touchframe();
         wlserver_unlock();
     }
     void CWaylandInputThread::Wayland_Touch_Cancel( wl_touch *pTouch )
@@ -3446,6 +3482,7 @@ namespace gamescope
         wlserver_lock();
         for ( auto &[ nId, state ] : m_TouchPlaneStates )
             wlserver_touchup( nId, ++m_uFakeTimestamp );
+        wlserver_touchframe();
         wlserver_unlock();
 
         m_TouchPlaneStates.clear();

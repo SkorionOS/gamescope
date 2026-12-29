@@ -61,6 +61,16 @@ void close_virtual_connector_key(gamescope::VirtualConnectorKey_t eKey);
 
 static LogScope openvr_log("openvr");
 
+#if HAVE_OPENVR_MOUSE_EVENT_NAMES
+static constexpr vr::EVREventType k_EVREvent_MouseEnter = vr::VREvent_MouseEnter;
+static constexpr vr::EVREventType k_EVREvent_MouseLeave = vr::VREvent_MouseLeave;
+static constexpr vr::EVREventType k_EVREvent_OverlayMouseFocusChanged = vr::VREvent_OverlayMouseFocusChanged;
+#else
+static constexpr vr::EVREventType k_EVREvent_MouseEnter = vr::VREvent_FocusEnter;
+static constexpr vr::EVREventType k_EVREvent_MouseLeave = vr::VREvent_FocusLeave;
+static constexpr vr::EVREventType k_EVREvent_OverlayMouseFocusChanged = vr::VREvent_OverlayFocusChanged;
+#endif
+
 static bool GetVulkanInstanceExtensionsRequired( std::vector< std::string > &outInstanceExtensionList );
 static bool GetVulkanDeviceExtensionsRequired( VkPhysicalDevice pPhysicalDevice, std::vector< std::string > &outDeviceExtensionList );
 
@@ -358,12 +368,19 @@ namespace gamescope
         }
 
         bool IsTouchForbidden() const { return m_bForbidTouchMode; }
+        bool HasNestedPopup() const { return m_bHasNestedPopup; }
 
         virtual void SetProperty( ConnectorProperty eProperty, std::any value )
         {
             if ( eProperty == ConnectorProperty::IsFileBrowser )
             {
                 m_bForbidTouchMode = std::any_cast<bool>( value );
+            }
+            else if ( eProperty == ConnectorProperty::HasNestedPopup )
+            {
+                bool bHasNestedPopup = std::any_cast<bool>( value );
+                if ( m_bHasNestedPopup.exchange( bHasNestedPopup ) != bHasNestedPopup )
+                    openvr_log.debugf( "Connector %p nested popup: %s", this, bHasNestedPopup ? "open" : "closed" );
             }
         }
 
@@ -458,7 +475,9 @@ namespace gamescope
         uint32_t m_uNextCompositeImage = 0;
         bool m_bWarnedCompositeExhaustion = false;
 
-        bool m_bForbidTouchMode = false;
+        // Set on the steamcompmgr thread, read on the VR input thread.
+        std::atomic<bool> m_bForbidTouchMode = { false };
+        std::atomic<bool> m_bHasNestedPopup = { false };
     };
 
 	class COpenVRBackend final : public CBaseBackend
@@ -907,6 +926,12 @@ namespace gamescope
 
                 if ( VirtualConnectorKeyIsNonSteamWindow( pMouseConnector->GetVirtualConnectorKey() ) )
                 {
+                    // A touch on a submenu can be reported on the submenu's X window instead of the menu's grab window. Chromium only
+                    // converts the press into the grab window's coordinates, not the release, so it handles the release at the wrong spot
+                    // and the item never activates. We still use touch for single popups, so lists in them can be scrolled.
+                    if ( pMouseConnector->HasNestedPopup() )
+                        return TouchClickModes::Left;
+
                     return TouchClickModes::Passthrough;
                 }
 
@@ -1182,7 +1207,10 @@ namespace gamescope
 
             wlserver_lock();
             if ( uButton == BTN_LEFT )
+            {
                 wlserver_touchup( 0, ++m_uFakeTimestamp );
+                wlserver_touchframe();
+            }
             else
                 wlserver_mousebutton( uButton, false, ++m_uFakeTimestamp );
             wlserver_unlock();
@@ -1365,7 +1393,7 @@ namespace gamescope
                     }
                     break;
                 }
-                case vr::VREvent_FocusEnter:
+                case k_EVREvent_MouseEnter:
                     {
                         if (pConnector)
                         {
@@ -1376,7 +1404,7 @@ namespace gamescope
                     }
                     break;
 
-                case vr::VREvent_FocusLeave:
+                case k_EVREvent_MouseLeave:
                     {
                         if ( g_FocusedVROverlayMouse == hOverlay )
                         {
@@ -1388,7 +1416,7 @@ namespace gamescope
                     }
                     break;
 
-                case vr::VREvent_OverlayFocusChanged:
+                case k_EVREvent_OverlayMouseFocusChanged:
                     {
                         SetMouseFocus( vrEvent.data.overlay.overlayHandle );
                     }
@@ -1481,6 +1509,7 @@ namespace gamescope
                                         wlserver_touchdown(flX, flY, 0, ++m_uFakeTimestamp);
                                     else
                                         wlserver_touchup(0, ++m_uFakeTimestamp);
+                                    wlserver_touchframe();
                                 }
                                 else if (vrEvent.data.mouse.button == vr::VRMouseButton_Right)
                                 {
@@ -1539,6 +1568,7 @@ namespace gamescope
 
                 wlserver_lock();
                 wlserver_touchmotion(flTouchMoveX, flTouchMoveY, 0, ++m_uFakeTimestamp, bAlwaysMoveCursor);
+                wlserver_touchframe();
                 wlserver_unlock();
             }
         }
@@ -1723,7 +1753,7 @@ namespace gamescope
 
         // Missing cursor info can mean it has not been routed to this connector yet.
         bool bHideLaserIntersection = bIsConnectorCurrentMouseFocus && m_bCursorImageKnown && !pCursorLayer && !pCursorInfo;
-        if ( IsRelativeMouse() )
+        if ( IsRelativeMouse() && cv_vr_trackpad_relative_mouse_mode )
             bHideLaserIntersection = cv_vr_trackpad_hide_laser;
 
         if ( bHideLaserIntersection != m_bHideLaserIntersection )
@@ -1742,10 +1772,11 @@ namespace gamescope
             vHotspot.v[ 1 ] = static_cast< float >( pCursorInfo->uYHotspot ) / pCursorInfo->uHeight;
             vr::VROverlay()->SetOverlayTransformCursor( m_CursorPlane.GetOverlay(), &vHotspot );
 
+            // The layer is placed by its top-left corner, add the hotspot back to get the pointer.
             vr::HmdVector2_t vMousePos =
             {
-                static_cast<float>( -pCursorLayer->offset.x ),
-                static_cast<float>( static_cast<float>( g_nOutputHeight ) + pCursorLayer->offset.y ),
+                static_cast<float>( -pCursorLayer->offset.x + pCursorInfo->uXHotspot / pCursorLayer->scale.x ),
+                static_cast<float>( static_cast<float>( g_nOutputHeight ) + pCursorLayer->offset.y - pCursorInfo->uYHotspot / pCursorLayer->scale.y ),
             };
 
             FrameInfo_t::Layer_t textureLayer = *pCursorLayer;

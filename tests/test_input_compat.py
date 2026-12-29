@@ -179,7 +179,7 @@ for value in [None, '0', '1']:
     subprocess.run([str(out/'overlay_harness')], env=env, check=True)
 print('PASS: production physical-key handler, Super/Ctrl routing, paired releases, modifiers, missing Steam; GS_ENABLE_CTRL_12 unset/0/1')
 
-touch = wayland[wayland.index('    static std::pair<double, double> TouchToOutput'):wayland.index('    /////////////////////////\n    // Backend Instantiator')]
+touch = wayland[wayland.index('    static glm::dvec2 TouchToOutput'):wayland.index('    /////////////////////////\n    // Backend Instantiator')]
 build('touch_harness', r'''
 #include <cstdint>
 #include <cassert>
@@ -188,6 +188,7 @@ build('touch_harness', r'''
 #include <utility>
 #include <unordered_map>
 #include <vector>
+namespace glm { struct dvec2 { double x, y; }; }
 using wl_fixed_t = int32_t;
 struct wl_touch {};
 struct wl_surface { void *data; bool toplevel = true; };
@@ -208,12 +209,15 @@ std::vector<Event> events;
 void wlserver_touchdown(double x, double y, int id, uint32_t time) { assert(locked); events.push_back({'d', x, y, id, time}); }
 void wlserver_touchmotion(double x, double y, int id, uint32_t time) { assert(locked); events.push_back({'m', x, y, id, time}); }
 void wlserver_touchup(int id, uint32_t time) { assert(locked); events.push_back({'u', 0, 0, id, time}); }
+int frames = 0;
+void wlserver_touchframe() { assert(locked); ++frames; }
 struct CWaylandInputThread {
     uint32_t m_uFakeTimestamp = 0;
     std::unordered_map<int32_t, WaylandPlaneState> m_TouchPlaneStates;
     void Wayland_Touch_Down(wl_touch *, uint32_t, uint32_t, wl_surface *, int32_t, wl_fixed_t, wl_fixed_t);
     void Wayland_Touch_Up(wl_touch *, uint32_t, uint32_t, int32_t);
     void Wayland_Touch_Motion(wl_touch *, uint32_t, int32_t, wl_fixed_t, wl_fixed_t);
+    void Wayland_Touch_Frame(wl_touch *);
     void Wayland_Touch_Cancel(wl_touch *);
 };
 ''' + touch + r'''
@@ -224,6 +228,9 @@ int main() {
     wl_surface surface{&plane};
     input.Wayland_Touch_Down(nullptr, 0, 0, &surface, 3, 256*200, 256*100);
     assert(events.size() == 1 && events[0].kind == 'd');
+    assert(frames == 0);
+    input.Wayland_Touch_Frame(nullptr);
+    assert(frames == 1 && !locked);
     assert(near(events[0].x, 420.0/1920) && near(events[0].y, 210.0/1080));
     // Motion must use the touchdown snapshot, even after the surface disappears.
     surface.data = nullptr; plane.state = WaylandPlaneState{120, 0, 0};
@@ -251,11 +258,11 @@ int main() {
     input.Wayland_Touch_Cancel(nullptr);
     assert(events.size() == 7 && events[5].kind == 'u' && events[6].kind == 'u');
     assert(events[5].id != events[6].id);
-    assert(input.m_TouchPlaneStates.empty() && !locked);
+    assert(input.m_TouchPlaneStates.empty() && !locked && frames == 2);
     input.Wayland_Touch_Cancel(nullptr);
-    assert(events.size() == 7);
+    assert(events.size() == 7 && frames == 3);
     for (size_t i = 0; i < events.size(); ++i) assert(events[i].time == i+1);
 }
 ''')
 subprocess.run([str(out/'touch_harness')], check=True)
-print('PASS: production nested-touch handlers, fractional scale/offsets, destroyed surface snapshots, ignored IDs, multi-touch cancellation and monotonic timestamps')
+print('PASS: production nested-touch handlers, fractional scale/offsets, destroyed surface snapshots, ignored IDs, multi-touch cancellation, touch-frame forwarding and monotonic timestamps')

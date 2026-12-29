@@ -309,8 +309,10 @@ const char usage[] =
 	"Keyboard shortcuts:\n"
 	"  Super + F                      toggle fullscreen\n"
 	"  Super + N                      toggle nearest neighbour filtering\n"
+	"  Super + B                      toggle bilinear filtering\n"
 	"  Super + U                      toggle FSR upscaling\n"
 	"  Super + Y                      toggle NIS upscaling\n"
+	"  Super + T                      toggle SGSR upscaling\n"
 	"  Super + I                      increase FSR sharpness by 1\n"
 	"  Super + O                      decrease FSR sharpness by 1\n"
 	"  Super + S                      take a screenshot\n"
@@ -756,6 +758,10 @@ char **g_argv;
 
 extern char **environ;
 
+#if HAVE_SYSTEMD
+void logind_sleep_init();
+#endif
+
 int main(int argc, char **argv)
 {
 	g_argc = argc;
@@ -1154,6 +1160,10 @@ int main(int argc, char **argv)
 	{
 		fprintf( stderr, "Warning: failed to setup PipeWire, screen capture won't be available\n" );
 	}
+#endif
+
+#if HAVE_SYSTEMD
+	logind_sleep_init();
 #endif
 
 	std::thread steamCompMgrThread( steamCompMgrThreadRun, argc, argv );
